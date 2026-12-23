@@ -99,17 +99,13 @@ namespace Files.App.Utils.Storage
 			if (result)
 			{
 				fsProgress.ReportStatus(FileSystemStatusCode.Success);
-				var copiedSources = GetSuccessfulResults(copyResult.Items);
-				if (copiedSources.Any())
+				var copiedSources = MatchResultsWithSources(GetSuccessfulResults(copyResult.Items), sourceRename);
+				if (copiedSources.Count > 0)
 				{
-					var sourceMatch = await copiedSources.Select(x => sourceRename
-						.SingleOrDefault(s => s.Path.Equals(x.Source, StringComparison.OrdinalIgnoreCase))).WhereNotNull().ToListAsync();
-
 					return new StorageHistory(
 						FileOperationType.Copy,
-						sourceMatch,
-						await copiedSources.Zip(sourceMatch, (rSrc, oSrc) => new { rSrc, oSrc })
-							.Select(item => StorageHelpers.FromPathAndType(item.rSrc.Destination, item.oSrc.ItemType)).ToListAsync());
+						copiedSources.Select(item => item.Original).ToList(),
+						copiedSources.Select(item => StorageHelpers.FromPathAndType(item.Destination, item.Original.ItemType)).ToList());
 				}
 
 				// Cannot undo overwrite operation
@@ -401,17 +397,15 @@ namespace Files.App.Utils.Storage
 						await ShellViewModel.RemoveFileOrFolderAsync(itemPath);
 				}
 
-				var recycledSources = GetSuccessfulResults(deleteResult.Items);
-				if (recycledSources.Any())
+				var recycledSources = MatchResultsWithSources(
+					GetSuccessfulResults(deleteResult.Items),
+					source.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase));
+				if (recycledSources.Count > 0)
 				{
-					var sourceMatch = await recycledSources.Select(x => source.DistinctBy(x => x.Path)
-						.SingleOrDefault(s => s.Path.Equals(x.Source, StringComparison.OrdinalIgnoreCase))).WhereNotNull().ToListAsync();
-
 					return new StorageHistory(
 						FileOperationType.Recycle,
-						sourceMatch,
-						await recycledSources.Zip(sourceMatch, (rSrc, oSrc) => new { rSrc, oSrc })
-							.Select(item => StorageHelpers.FromPathAndType(item.rSrc.Destination, item.oSrc.ItemType)).ToListAsync());
+						recycledSources.Select(item => item.Original).ToList(),
+						recycledSources.Select(item => StorageHelpers.FromPathAndType(item.Destination, item.Original.ItemType)).ToList());
 				}
 
 				return new StorageHistory(FileOperationType.Delete, source, null);
@@ -564,16 +558,13 @@ namespace Files.App.Utils.Storage
 				fsProgress.ReportStatus(FileSystemStatusCode.Success);
 
 				var allItemsTransferred = AreOtherItemsTransferred([]);
-				var movedSources = GetSuccessfulResults(moveResult.Items);
-				if (movedSources.Any())
+				var movedSources = MatchResultsWithSources(GetSuccessfulResults(moveResult.Items), sourceRename);
+				if (movedSources.Count > 0)
 				{
-					var sourceMatch = await movedSources.Select(x => sourceRename
-						.SingleOrDefault(s => s.Path.Equals(x.Source, StringComparison.OrdinalIgnoreCase))).WhereNotNull().ToListAsync();
-
-					return new(new StorageHistory(FileOperationType.Move,
-						sourceMatch,
-						await movedSources.Zip(sourceMatch, (rSrc, oSrc) => new { rSrc, oSrc })
-							.Select(item => StorageHelpers.FromPathAndType(item.rSrc.Destination, item.oSrc.ItemType)).ToListAsync()), allItemsTransferred);
+					return new(new StorageHistory(
+						FileOperationType.Move,
+						movedSources.Select(item => item.Original).ToList(),
+						movedSources.Select(item => StorageHelpers.FromPathAndType(item.Destination, item.Original.ItemType)).ToList()), allItemsTransferred);
 				}
 
 				// Cannot undo overwrite operation
@@ -816,22 +807,20 @@ namespace Files.App.Utils.Storage
 			{
 				fsProgress.ReportStatus(FileSystemStatusCode.Success);
 
-				var movedSources = GetSuccessfulResults(moveResult.Items);
-				if (movedSources.Any())
+				var restoredSources = MatchResultsWithSources(GetSuccessfulResults(moveResult.Items), source);
+				if (restoredSources.Count > 0)
 				{
-					var sourceMatch = await movedSources.Select(x => source
-						.SingleOrDefault(s => s.Path.Equals(x.Source, StringComparison.OrdinalIgnoreCase))).WhereNotNull().ToListAsync();
-
 					// Recycle bin also stores a file starting with $I for each item
-					await DeleteItemsAsync(await movedSources.Zip(sourceMatch, (rSrc, oSrc) => new { rSrc, oSrc })
-						.Select(src => StorageHelpers.FromPathAndType(
-							GetRecycleMetadataPath(src.rSrc.Source) ?? throw new InvalidOperationException("The recycle bin metadata path is invalid."),
-							src.oSrc.ItemType)).ToListAsync(), null, true, cancellationToken);
+					await DeleteItemsAsync(
+						restoredSources.Select(item => StorageHelpers.FromPathAndType(
+							GetRecycleMetadataPath(item.Source) ?? throw new InvalidOperationException("The recycle bin metadata path is invalid."),
+							item.Original.ItemType)).ToList(),
+						null, true, cancellationToken);
 
-					return new StorageHistory(FileOperationType.Restore,
-						sourceMatch,
-						await movedSources.Zip(sourceMatch, (rSrc, oSrc) => new { rSrc, oSrc })
-							.Select(item => StorageHelpers.FromPathAndType(item.rSrc.Destination, item.oSrc.ItemType)).ToListAsync());
+					return new StorageHistory(
+						FileOperationType.Restore,
+						restoredSources.Select(item => item.Original).ToList(),
+						restoredSources.Select(item => StorageHelpers.FromPathAndType(item.Destination, item.Original.ItemType)).ToList());
 				}
 				// Cannot undo overwrite operation
 				return null;
@@ -962,6 +951,23 @@ namespace Files.App.Utils.Storage
 					yield return (result, source, destination);
 				}
 			}
+		}
+
+		private static List<(string Source, string Destination, IStorageItemWithPath Original)> MatchResultsWithSources(
+			IEnumerable<(ShellOperationItemResult Result, string Source, string Destination)> results,
+			IEnumerable<IStorageItemWithPath> sources)
+		{
+			var sourceList = sources as ICollection<IStorageItemWithPath> ?? [.. sources];
+			var matched = new List<(string Source, string Destination, IStorageItemWithPath Original)>();
+
+			foreach (var result in results)
+			{
+				// Filter only after matching each result with its source so unmatched child entries cannot shift subsequent pairs
+				if (sourceList.SingleOrDefault(s => s.Path.Equals(result.Source, StringComparison.OrdinalIgnoreCase)) is { } original)
+					matched.Add((result.Source, result.Destination, original));
+			}
+
+			return matched;
 		}
 
 		private static string? GetRecycleMetadataPath(string recyclePath)
